@@ -1,0 +1,951 @@
+#!/usr/bin/env python3
+"""
+Crawl the Food + Drink category of cambridgeday.com, use Claude to identify every
+restaurant/cafe/bar named in each article, look up addresses via Google Places,
+and write everything into a Google Sheet.
+
+Setup:
+    pip install -r requirements.txt
+    export ANTHROPIC_API_KEY=...
+    export GOOGLE_MAPS_API_KEY=...
+    Download an OAuth "Desktop app" client secret from Google Cloud Console
+    (API: Google Sheets API) and save it as client_secret.json next to this
+    script (or pass --client-secrets /path/to/file.json).
+
+Run:
+    python3 cambridgeday_restaurants.py
+
+The first run opens a browser for a one-time Google sign-in/consent, then caches
+a token.json next to this script. Re-running the script only processes articles
+it hasn't seen before (tracked in cambridgeday_state.json) and appends new rows
+to the same Google Sheet.
+
+Use --dry-run to crawl + extract + resolve addresses without touching Google Sheets
+(writes the results to a local JSON file instead) -- handy for checking quality
+before spending a real Sheets write.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
+
+LOG = logging.getLogger("cambridgeday_restaurants")
+
+DEFAULT_CATEGORY_URL = "https://www.cambridgeday.com/category/arts-and-culture/food/"
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "CambridgeDayRestaurantRoundup/1.0 (personal research script)"
+)
+# Boilerplate that Cambridge Day appends to every article (donation pitch, etc.)
+# -- cut the article text off at the first of these markers.
+TRAILING_BOILERPLATE_MARKERS = (
+    "Support our work",
+    "A stronger Cambridge Day",
+    "Please consider making a financial contribution",
+)
+# Cambridge, MA city center -- used to bias Places API results toward the area
+# Cambridge Day actually covers (Cambridge/Somerville/Boston metro).
+CAMBRIDGE_MA_LATLNG = (42.3736, -71.1097)
+
+DEFAULT_STATE_FILE = "cambridgeday_state.json"
+DEFAULT_CLIENT_SECRETS = "client_secret.json"
+DEFAULT_TOKEN_FILE = "token.json"
+GOOGLE_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+
+
+# --------------------------------------------------------------------------- #
+# Data model
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Article:
+    url: str
+    title: str
+    date: Optional[datetime]
+    author: Optional[str]
+    text: str = ""
+
+
+@dataclass
+class RestaurantMention:
+    name: str
+    excerpt: str
+    address: Optional[str]
+    article_title: str
+    article_url: str
+    article_date: Optional[str]
+
+
+# --------------------------------------------------------------------------- #
+# HTTP helpers
+# --------------------------------------------------------------------------- #
+
+
+def build_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    adapter = requests.adapters.HTTPAdapter(max_retries=3)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+# --------------------------------------------------------------------------- #
+# Crawling the category listing
+# --------------------------------------------------------------------------- #
+
+
+def parse_listing_page(html: str) -> list[dict]:
+    soup = BeautifulSoup(html, "html.parser")
+    main = soup.find("main", id="main") or soup.select_one("main.site-main")
+    if main is None:
+        return []
+
+    entries = []
+    for art in main.find_all("article"):
+        h2 = art.find("h2", class_="entry-title")
+        if h2 is None:
+            # Not a main post-loop article (defensive; shouldn't happen inside <main>).
+            continue
+        link = h2.find("a")
+        if link is None or not link.get("href"):
+            continue
+        time_tag = art.find("time", class_="entry-date")
+        date_dt = None
+        if time_tag and time_tag.get("datetime"):
+            try:
+                date_dt = datetime.fromisoformat(time_tag["datetime"])
+            except ValueError:
+                date_dt = None
+        author_tag = art.select_one(".author.vcard a")
+        entries.append(
+            {
+                "url": link["href"],
+                "title": link.get_text(strip=True),
+                "date": date_dt,
+                "author": author_tag.get_text(strip=True) if author_tag else None,
+            }
+        )
+    return entries
+
+
+def crawl_article_list(
+    session: requests.Session,
+    category_url: str,
+    cutoff_dt: datetime,
+    max_pages: int,
+    sleep_s: float,
+) -> list[Article]:
+    articles: list[Article] = []
+    page = 1
+    while page <= max_pages:
+        page_url = category_url if page == 1 else urljoin(category_url, f"page/{page}/")
+        LOG.info("Fetching listing page %d: %s", page, page_url)
+        resp = session.get(page_url, timeout=20)
+        if resp.status_code == 404:
+            LOG.info("Page %d returned 404 -- end of archive.", page)
+            break
+        resp.raise_for_status()
+
+        entries = parse_listing_page(resp.text)
+        if not entries:
+            LOG.info("Page %d had no articles -- stopping.", page)
+            break
+
+        hit_cutoff = False
+        for e in entries:
+            if e["date"] is not None and e["date"] < cutoff_dt:
+                hit_cutoff = True
+                continue
+            articles.append(Article(url=e["url"], title=e["title"], date=e["date"], author=e["author"]))
+
+        if hit_cutoff:
+            LOG.info("Reached articles older than the cutoff date on page %d -- stopping.", page)
+            break
+
+        page += 1
+        time.sleep(sleep_s)
+
+    return articles
+
+
+def fetch_article_text(session: requests.Session, url: str) -> str:
+    resp = session.get(url, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    content = soup.select_one("div.entry-content")
+    if content is None:
+        return ""
+
+    for tag in content.select("script, style, .sharedaddy, .jp-relatedposts"):
+        tag.decompose()
+
+    text = content.get_text(" ", strip=True)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    for marker in TRAILING_BOILERPLATE_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].strip()
+            break
+
+    return text
+
+
+# --------------------------------------------------------------------------- #
+# Restaurant extraction via the Anthropic API
+# --------------------------------------------------------------------------- #
+
+EXTRACTION_SYSTEM_PROMPT = """\
+You read local food-news articles from Cambridge Day (covering Cambridge/Somerville/\
+Boston, Massachusetts) and extract every restaurant, cafe, bar, bakery or other food \
+or drink business that is named in the article. You respond with strict JSON only.\
+"""
+
+EXTRACTION_USER_TEMPLATE = """\
+Article title: {title}
+Published: {date}
+URL: {url}
+
+Article text:
+\"\"\"
+{text}
+\"\"\"
+
+Return ONLY a JSON array (no prose, no markdown code fences) listing every distinct \
+restaurant, cafe, bar, bakery or other food/drink business named in the article text \
+above. For each one, include these fields:
+- "name": the business's name exactly as it appears in the article
+- "excerpt": a short verbatim quote (under 40 words) copied from the article text \
+that mentions this business
+- "address": a street address ONLY if one is explicitly stated in the article text \
+for this business, otherwise null
+
+Rules:
+- Include a business only if it is actually named (skip vague references like "the \
+restaurant" or "a nearby cafe").
+- Include every distinct business mentioned, even ones only referenced in passing, \
+closed, or under previous ownership -- not just the main subject of the article.
+- Do not include non-food businesses, publications, neighborhoods, or people.
+- Do not invent or guess an address; leave it null unless it's actually in the text.
+- Do not list the same business twice.
+- If no restaurants/food businesses are named, return [].
+"""
+
+
+def extract_restaurants_with_claude(client, model: str, article: Article) -> list[dict]:
+    if not article.text:
+        return []
+
+    prompt = EXTRACTION_USER_TEMPLATE.format(
+        title=article.title,
+        date=article.date.isoformat() if article.date else "unknown",
+        url=article.url,
+        text=article.text,
+    )
+    response = client.messages.create(
+        model=model,
+        max_tokens=2000,
+        system=EXTRACTION_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = "".join(block.text for block in response.content if getattr(block, "type", None) == "text").strip()
+    raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+    raw = re.sub(r"\n?```$", "", raw).strip()
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        LOG.warning("Could not parse Claude's response for %s; skipping. Raw: %.200s", article.url, raw)
+        return []
+
+    if not isinstance(data, list):
+        LOG.warning("Claude's response for %s was not a JSON array; skipping.", article.url)
+        return []
+
+    cleaned = []
+    seen_names = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name = (item.get("name") or "").strip()
+        if not name or name.lower() in seen_names:
+            continue
+        seen_names.add(name.lower())
+        cleaned.append(
+            {
+                "name": name,
+                "excerpt": (item.get("excerpt") or "").strip(),
+                "address": (item.get("address") or None),
+            }
+        )
+    return cleaned
+
+
+# --------------------------------------------------------------------------- #
+# Address lookup via Google Places
+# --------------------------------------------------------------------------- #
+
+
+PLACES_SEARCH_TEXT_URL = "https://places.googleapis.com/v1/places:searchText"
+
+
+def lookup_address(session: requests.Session, api_key: str, name: str) -> Optional[str]:
+    lat, lng = CAMBRIDGE_MA_LATLNG
+    body = {
+        "textQuery": f"{name} restaurant Cambridge Massachusetts",
+        "locationBias": {
+            "circle": {"center": {"latitude": lat, "longitude": lng}, "radius": 20000.0}
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": "places.formattedAddress",
+    }
+    try:
+        resp = session.post(PLACES_SEARCH_TEXT_URL, json=body, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        LOG.warning("Places lookup failed for %r: %s", name, exc)
+        return None
+
+    places = data.get("places") or []
+    if places:
+        return places[0].get("formattedAddress")
+    return None
+
+
+class AddressResolver:
+    """Resolves (and caches) restaurant addresses via Google Places."""
+
+    def __init__(self, session: requests.Session, api_key: Optional[str], sleep_s: float):
+        self.session = session
+        self.api_key = api_key
+        self.sleep_s = sleep_s
+        self._cache: dict[str, Optional[str]] = {}
+
+    def resolve(self, name: str, address_from_text: Optional[str]) -> Optional[str]:
+        if address_from_text:
+            return address_from_text
+        if not self.api_key:
+            return None
+        key = name.strip().lower()
+        if key in self._cache:
+            return self._cache[key]
+        address = lookup_address(self.session, self.api_key, name)
+        self._cache[key] = address
+        time.sleep(self.sleep_s)
+        return address
+
+
+def geocode_address(session: requests.Session, api_key: str, address: str) -> Optional[tuple[float, float]]:
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": "places.location",
+    }
+    try:
+        resp = session.post(
+            PLACES_SEARCH_TEXT_URL, json={"textQuery": address}, headers=headers, timeout=15
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        LOG.warning("Geocoding failed for %r: %s", address, exc)
+        return None
+
+    places = data.get("places") or []
+    if places:
+        location = places[0].get("location")
+        if location and "latitude" in location and "longitude" in location:
+            return (location["latitude"], location["longitude"])
+    return None
+
+
+class CoordinateResolver:
+    """Resolves (and caches) lat/lng for a street address via Google Places."""
+
+    def __init__(self, session: requests.Session, api_key: Optional[str], sleep_s: float):
+        self.session = session
+        self.api_key = api_key
+        self.sleep_s = sleep_s
+        self._cache: dict[str, Optional[tuple[float, float]]] = {}
+
+    def resolve(self, address: str) -> Optional[tuple[float, float]]:
+        if not self.api_key or not address:
+            return None
+        key = address.strip().lower()
+        if key in self._cache:
+            return self._cache[key]
+        coords = geocode_address(self.session, self.api_key, address)
+        self._cache[key] = coords
+        time.sleep(self.sleep_s)
+        return coords
+
+
+# --------------------------------------------------------------------------- #
+# State (so re-runs don't redo work)
+# --------------------------------------------------------------------------- #
+
+
+def load_state(path: Path) -> dict:
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"processed_urls": [], "spreadsheet_id": None, "pending_rows": []}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.write_text(json.dumps(state, indent=2, default=str))
+
+
+# --------------------------------------------------------------------------- #
+# Google Sheets writing
+# --------------------------------------------------------------------------- #
+
+
+def get_sheets_service(client_secrets_path: Path, token_path: Path):
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    from googleapiclient.discovery import build
+
+    creds = None
+    if token_path.exists():
+        creds = Credentials.from_authorized_user_file(str(token_path), GOOGLE_SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not client_secrets_path.exists():
+                raise FileNotFoundError(
+                    f"Google OAuth client secret not found at {client_secrets_path}. "
+                    "Download one from Google Cloud Console (OAuth client type: Desktop app)."
+                )
+            flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets_path), GOOGLE_SCOPES)
+            creds = flow.run_local_server(port=0)
+        token_path.write_text(creds.to_json())
+
+    return build("sheets", "v4", credentials=creds)
+
+
+SHEET_TAB_NAME = "Restaurants"
+SHEET_HEADERS = ["Restaurant", "Address", "Excerpt", "Article", "Date"]
+
+
+def _row_values(m: RestaurantMention) -> list[str]:
+    return [m.name, m.address or "", m.excerpt, m.article_url, m.article_date or ""]
+
+
+def create_spreadsheet_with_rows(sheets_service, title: str, rows: list[RestaurantMention]) -> str:
+    spreadsheet = (
+        sheets_service.spreadsheets()
+        .create(
+            body={
+                "properties": {"title": title},
+                "sheets": [{"properties": {"sheetId": 0, "title": SHEET_TAB_NAME}}],
+            },
+            fields="spreadsheetId",
+        )
+        .execute(num_retries=5)
+    )
+    spreadsheet_id = spreadsheet["spreadsheetId"]
+
+    values = [SHEET_HEADERS] + [_row_values(m) for m in rows]
+    sheets_service.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id,
+        range=f"{SHEET_TAB_NAME}!A1",
+        valueInputOption="USER_ENTERED",
+        body={"values": values},
+    ).execute(num_retries=5)
+
+    sheets_service.spreadsheets().batchUpdate(
+        spreadsheetId=spreadsheet_id,
+        body={
+            "requests": [
+                {
+                    "repeatCell": {
+                        "range": {"sheetId": 0, "startRowIndex": 0, "endRowIndex": 1},
+                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                        "fields": "userEnteredFormat.textFormat.bold",
+                    }
+                },
+                {
+                    "updateSheetProperties": {
+                        "properties": {"sheetId": 0, "gridProperties": {"frozenRowCount": 1}},
+                        "fields": "gridProperties.frozenRowCount",
+                    }
+                },
+            ]
+        },
+    ).execute(num_retries=5)
+
+    return spreadsheet_id
+
+
+def append_rows_to_spreadsheet(sheets_service, spreadsheet_id: str, rows: list[RestaurantMention]) -> None:
+    values = [_row_values(m) for m in rows]
+    sheets_service.spreadsheets().values().append(
+        spreadsheetId=spreadsheet_id,
+        range=f"{SHEET_TAB_NAME}!A1",
+        valueInputOption="USER_ENTERED",
+        insertDataOption="INSERT_ROWS",
+        body={"values": values},
+    ).execute(num_retries=5)
+
+
+def backfill_missing_addresses(sheets_service, spreadsheet_id: str, resolver: "AddressResolver") -> int:
+    """Looks up (via Places) and fills in the Address column for existing rows that
+    don't have one yet -- e.g. after an earlier run with --skip-places. Doesn't touch
+    rows that already have an address, and doesn't re-crawl or call Claude at all."""
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:B")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    updates = []
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        name = row[0] if len(row) > 0 else ""
+        address = row[1] if len(row) > 1 else ""
+        if not name or address:
+            continue
+        resolved = resolver.resolve(name, None)
+        if resolved:
+            updates.append({"range": f"{SHEET_TAB_NAME}!B{i}", "values": [[resolved]]})
+
+    if updates:
+        sheets_service.spreadsheets().values().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"valueInputOption": "USER_ENTERED", "data": updates},
+        ).execute(num_retries=5)
+
+    return len(updates)
+
+
+def _col_letter(n: int) -> str:
+    """1 -> A, 2 -> B, ..., 26 -> Z, 27 -> AA, etc."""
+    letters = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+LAT_HEADER = "Latitude"
+LON_HEADER = "Longitude"
+CUISINE_HEADER = "Cuisine"
+
+
+def _ensure_columns(sheets_service, spreadsheet_id: str, headers: list[str]) -> list[int]:
+    """Makes sure the sheet has all of `headers` as columns, appending any that are
+    missing at the end of the header row. Returns their 1-based column numbers, in
+    the same order as `headers`."""
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!1:1")
+        .execute(num_retries=5)
+    )
+    header_row = (result.get("values") or [[]])[0]
+
+    missing = [h for h in headers if h not in header_row]
+    if missing:
+        start_col = len(header_row) + 1
+        end_col = start_col + len(missing) - 1
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range=f"{SHEET_TAB_NAME}!{_col_letter(start_col)}1:{_col_letter(end_col)}1",
+            valueInputOption="USER_ENTERED",
+            body={"values": [missing]},
+        ).execute(num_retries=5)
+        header_row = header_row + missing
+
+    return [header_row.index(h) + 1 for h in headers]
+
+
+CELL_WRITE_CHUNK_SIZE = 100  # rows' worth of cell updates per batchUpdate call
+
+
+def _flush_cell_updates(sheets_service, spreadsheet_id: str, updates: list[dict]) -> None:
+    if not updates:
+        return
+    sheets_service.spreadsheets().values().batchUpdate(
+        spreadsheetId=spreadsheet_id,
+        body={"valueInputOption": "USER_ENTERED", "data": updates},
+    ).execute(num_retries=5)
+
+
+def backfill_missing_coordinates(sheets_service, spreadsheet_id: str, resolver: "CoordinateResolver") -> int:
+    """Geocodes the Address column into Latitude/Longitude columns (added if missing),
+    for rows that have an address but no coordinates yet. Doesn't touch rows that
+    already have coordinates, or rows with no address to geocode.
+
+    Writes back in small chunks (rather than one giant batchUpdate at the end) so a
+    network hiccup partway through a long run doesn't lose all the geocoding work
+    that's already been done -- rows already written stay written even if a later
+    chunk fails.
+    """
+    lat_col, lon_col = _ensure_columns(sheets_service, spreadsheet_id, [LAT_HEADER, LON_HEADER])
+    last_col = _col_letter(max(lat_col, lon_col))
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    to_geocode = []
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        address = row[1] if len(row) > 1 else ""
+        existing_lat = row[lat_col - 1] if len(row) >= lat_col else ""
+        existing_lon = row[lon_col - 1] if len(row) >= lon_col else ""
+        if address and not existing_lat and not existing_lon:
+            to_geocode.append((i, address))
+
+    LOG.info("%d rows need geocoding.", len(to_geocode))
+
+    filled = 0
+    pending_updates: list[dict] = []
+    for n, (i, address) in enumerate(to_geocode, 1):
+        coords = resolver.resolve(address)
+        if coords:
+            lat, lon = coords
+            pending_updates.append({"range": f"{SHEET_TAB_NAME}!{_col_letter(lat_col)}{i}", "values": [[lat]]})
+            pending_updates.append({"range": f"{SHEET_TAB_NAME}!{_col_letter(lon_col)}{i}", "values": [[lon]]})
+            filled += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE * 2:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Geocoded %d/%d, %d filled so far.", n, len(to_geocode), filled)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return filled
+
+
+CUISINE_SYSTEM_PROMPT = """\
+You read local food-news articles from Cambridge Day (covering Cambridge/Somerville/\
+Boston, Massachusetts) and identify the cuisine of each named restaurant. You respond \
+with strict JSON only.\
+"""
+
+CUISINE_USER_TEMPLATE = """\
+Article text:
+\"\"\"
+{text}
+\"\"\"
+
+For each of these restaurant names (exactly as given), identify its cuisine based on \
+what the article says or clearly implies -- be specific but concise (1-3 words, e.g. \
+"Mexican", "Hunan Chinese", "Seafood", "Bakery/Cafe", "New American"). If the article \
+genuinely gives no clue about a restaurant's cuisine, use null for it.
+
+Restaurant names:
+{names}
+
+Return ONLY a JSON object (no prose, no markdown code fences) mapping each restaurant \
+name exactly as given to its cuisine string or null, e.g.:
+{{"Restaurant A": "Italian", "Restaurant B": null}}
+"""
+
+
+def identify_cuisines_with_claude(client, model: str, article_text: str, names: list[str]) -> dict[str, str]:
+    if not article_text or not names:
+        return {}
+
+    prompt = CUISINE_USER_TEMPLATE.format(text=article_text, names="\n".join(f"- {n}" for n in names))
+    response = client.messages.create(
+        model=model,
+        max_tokens=1000,
+        system=CUISINE_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = "".join(block.text for block in response.content if getattr(block, "type", None) == "text").strip()
+    raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+    raw = re.sub(r"\n?```$", "", raw).strip()
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        LOG.warning("Could not parse cuisine response; skipping. Raw: %.200s", raw)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    return {k: v for k, v in data.items() if isinstance(v, str) and v.strip()}
+
+
+def backfill_cuisines(
+    sheets_service, claude, model: str, session: requests.Session, spreadsheet_id: str, sleep_s: float
+) -> int:
+    """Identifies each row's cuisine (via Claude, reading the full source article --
+    not just the stored excerpt, since an incidental mention may need the fuller
+    context) and fills in a Cuisine column (added if missing). Rows from the same
+    article are grouped into a single Claude call. Doesn't touch rows that already
+    have a cuisine, or rows with no article link."""
+    (cuisine_col,) = _ensure_columns(sheets_service, spreadsheet_id, [CUISINE_HEADER])
+    last_col = _col_letter(max(cuisine_col, 4))  # need column D (Article) at least
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    by_article: dict[str, list[tuple[int, str]]] = {}
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        name = row[0] if len(row) > 0 else ""
+        article_url = row[3] if len(row) > 3 else ""
+        existing_cuisine = row[cuisine_col - 1] if len(row) >= cuisine_col else ""
+        if name and article_url and not existing_cuisine:
+            by_article.setdefault(article_url, []).append((i, name))
+
+    total_rows = sum(len(v) for v in by_article.values())
+    LOG.info("%d articles need cuisine lookups, covering %d rows.", len(by_article), total_rows)
+
+    filled = 0
+    pending_updates: list[dict] = []
+    for n, (article_url, items) in enumerate(by_article.items(), 1):
+        try:
+            text = fetch_article_text(session, article_url)
+            cuisines = identify_cuisines_with_claude(claude, model, text, [name for _, name in items])
+        except Exception:
+            LOG.exception("Failed to get cuisines for %s -- skipping its rows.", article_url)
+            continue
+
+        for row_i, name in items:
+            cuisine = cuisines.get(name)
+            if cuisine:
+                pending_updates.append(
+                    {"range": f"{SHEET_TAB_NAME}!{_col_letter(cuisine_col)}{row_i}", "values": [[cuisine]]}
+                )
+                filled += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Processed %d/%d articles, %d cuisines filled so far.", n, len(by_article), filled)
+
+        time.sleep(sleep_s)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return filled
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--category-url", default=DEFAULT_CATEGORY_URL)
+    parser.add_argument("--years-back", type=float, default=3.0)
+    parser.add_argument("--max-pages", type=int, default=300, help="Safety cap on listing pages to crawl.")
+    parser.add_argument("--limit", type=int, default=None, help="Only process the first N new articles (testing).")
+    parser.add_argument("--sleep", type=float, default=0.5, help="Seconds to sleep between HTTP requests.")
+    parser.add_argument("--anthropic-model", default="claude-sonnet-5-5")
+    parser.add_argument("--sheet-title", default="Cambridge Day Restaurant Roundup")
+    parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
+    parser.add_argument("--client-secrets", default=DEFAULT_CLIENT_SECRETS)
+    parser.add_argument("--token-file", default=DEFAULT_TOKEN_FILE)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Skip Google Sheets entirely; write results to <state-file>.dry-run.json instead.",
+    )
+    parser.add_argument("--skip-places", action="store_true", help="Never call the Google Places API.")
+    parser.add_argument(
+        "--fill-missing-addresses",
+        action="store_true",
+        help=(
+            "Don't crawl or call Claude -- just look up (via Google Places) and fill in "
+            "the Address column for rows already in the sheet that don't have one yet."
+        ),
+    )
+    parser.add_argument(
+        "--add-coordinates",
+        action="store_true",
+        help=(
+            "Don't crawl or call Claude -- just geocode the Address column into "
+            "Latitude/Longitude columns (added if missing) for rows that have an "
+            "address but no coordinates yet."
+        ),
+    )
+    parser.add_argument(
+        "--add-cuisine",
+        action="store_true",
+        help=(
+            "Don't crawl again -- just identify each row's cuisine (via Claude, "
+            "reading the full source article) and fill in a Cuisine column (added "
+            "if missing) for rows that don't have one yet."
+        ),
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    import os
+
+    state_path = Path(args.state_file)
+    state = load_state(state_path)
+    session = build_session()
+
+    if args.fill_missing_addresses or args.add_coordinates or args.add_cuisine:
+        if not state.get("spreadsheet_id"):
+            LOG.error("No spreadsheet_id in %s -- run the script normally first to create a sheet.", state_path)
+            return 1
+        sheets_service = get_sheets_service(Path(args.client_secrets), Path(args.token_file))
+
+        if args.fill_missing_addresses or args.add_coordinates:
+            places_api_key = os.environ.get("GOOGLE_MAPS_API_KEY")
+            if not places_api_key:
+                LOG.error("GOOGLE_MAPS_API_KEY is required for --fill-missing-addresses/--add-coordinates.")
+                return 1
+
+            if args.fill_missing_addresses:
+                resolver = AddressResolver(session, places_api_key, args.sleep)
+                filled = backfill_missing_addresses(sheets_service, state["spreadsheet_id"], resolver)
+                LOG.info("Filled in %d missing addresses.", filled)
+
+            if args.add_coordinates:
+                coord_resolver = CoordinateResolver(session, places_api_key, args.sleep)
+                geocoded = backfill_missing_coordinates(sheets_service, state["spreadsheet_id"], coord_resolver)
+                LOG.info("Filled in %d sets of coordinates.", geocoded)
+
+        if args.add_cuisine:
+            anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
+            if not anthropic_api_key:
+                LOG.error("ANTHROPIC_API_KEY is required for --add-cuisine.")
+                return 1
+            try:
+                from anthropic import Anthropic
+            except ImportError:
+                LOG.error("The 'anthropic' package is required: pip install anthropic")
+                return 1
+            claude = Anthropic(api_key=anthropic_api_key)
+            cuisines_filled = backfill_cuisines(
+                sheets_service, claude, args.anthropic_model, session, state["spreadsheet_id"], args.sleep
+            )
+            LOG.info("Filled in %d cuisines.", cuisines_filled)
+
+        return 0
+
+    anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not anthropic_api_key:
+        LOG.error("ANTHROPIC_API_KEY is not set.")
+        return 1
+    try:
+        from anthropic import Anthropic
+    except ImportError:
+        LOG.error("The 'anthropic' package is required: pip install anthropic")
+        return 1
+    claude = Anthropic(api_key=anthropic_api_key)
+
+    places_api_key = None if args.skip_places else os.environ.get("GOOGLE_MAPS_API_KEY")
+    if not places_api_key and not args.skip_places:
+        LOG.warning("GOOGLE_MAPS_API_KEY is not set -- addresses will only come from article text.")
+
+    processed_urls = set(state["processed_urls"])
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=int(args.years_back * 365.25))
+
+    LOG.info("Crawling %s back to %s ...", args.category_url, cutoff_dt.date())
+    all_articles = crawl_article_list(session, args.category_url, cutoff_dt, args.max_pages, args.sleep)
+    LOG.info("Found %d articles within the window.", len(all_articles))
+
+    new_articles = [a for a in all_articles if a.url not in processed_urls]
+    if args.limit is not None:
+        new_articles = new_articles[: args.limit]
+    LOG.info("%d of those are new.", len(new_articles))
+
+    resolver = AddressResolver(session, places_api_key, args.sleep)
+    new_rows: list[RestaurantMention] = []
+
+    for i, article in enumerate(new_articles, 1):
+        LOG.info("[%d/%d] %s", i, len(new_articles), article.title)
+        try:
+            article.text = fetch_article_text(session, article.url)
+            mentions = extract_restaurants_with_claude(claude, args.anthropic_model, article)
+        except Exception:
+            LOG.exception("Failed to process %s -- skipping.", article.url)
+            continue
+
+        for m in mentions:
+            address = resolver.resolve(m["name"], m["address"])
+            new_rows.append(
+                RestaurantMention(
+                    name=m["name"],
+                    excerpt=m["excerpt"],
+                    address=address,
+                    article_title=article.title,
+                    article_url=article.url,
+                    article_date=article.date.date().isoformat() if article.date else None,
+                )
+            )
+
+        processed_urls.add(article.url)
+        state["processed_urls"] = sorted(processed_urls)
+        save_state(state_path, state)
+        time.sleep(args.sleep)
+
+    LOG.info("Extracted %d restaurant mentions from %d new articles.", len(new_rows), len(new_articles))
+
+    if not new_rows:
+        LOG.info("Nothing new to write.")
+        return 0
+
+    if args.dry_run:
+        out_path = state_path.with_suffix(".dry-run.json")
+        out_path.write_text(json.dumps([m.__dict__ for m in new_rows], indent=2, default=str))
+        LOG.info("Dry run -- wrote %d rows to %s instead of Google Sheets.", len(new_rows), out_path)
+        return 0
+
+    sheets_service = get_sheets_service(Path(args.client_secrets), Path(args.token_file))
+
+    if state.get("spreadsheet_id"):
+        LOG.info("Appending %d rows to existing sheet %s", len(new_rows), state["spreadsheet_id"])
+        append_rows_to_spreadsheet(sheets_service, state["spreadsheet_id"], new_rows)
+    else:
+        LOG.info("Creating new Google Sheet %r with %d rows", args.sheet_title, len(new_rows))
+        spreadsheet_id = create_spreadsheet_with_rows(sheets_service, args.sheet_title, new_rows)
+        state["spreadsheet_id"] = spreadsheet_id
+        save_state(state_path, state)
+        LOG.info("Created sheet: https://docs.google.com/spreadsheets/d/%s/edit", spreadsheet_id)
+
+    save_state(state_path, state)
+    LOG.info("Done. Sheet: https://docs.google.com/spreadsheets/d/%s/edit", state["spreadsheet_id"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
