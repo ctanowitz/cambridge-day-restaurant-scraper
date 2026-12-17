@@ -371,12 +371,18 @@ above. For each one, include these fields:
 that mentions this business
 - "address": a street address ONLY if one is explicitly stated in the article text \
 for this business, otherwise null
+- "is_main_subject": true if this business is what the article is centrally about \
+-- what it reviews, profiles or is primarily reporting on -- or false if it's a \
+passing/incidental mention (a comparison, a former tenant of the same space, a \
+different location of the same chain mentioned briefly, an aside). An article can \
+legitimately have more than one main subject (e.g. a roundup covering several \
+places on purpose) -- don't force a single winner.
 
 Rules:
 - Include a business only if it is actually named (skip vague references like "the \
 restaurant" or "a nearby cafe").
-- Include every distinct business mentioned, even ones only referenced in passing, \
-closed, or under previous ownership -- not just the main subject of the article.
+- Include every distinct business mentioned, even incidental ones -- just mark \
+is_main_subject accordingly. Don't omit a business because it's incidental.
 - Do not include non-food businesses, publications, neighborhoods, or people.
 - Do not invent or guess an address; leave it null unless it's actually in the text.
 - Do not list the same business twice.
@@ -428,6 +434,7 @@ def extract_restaurants_with_claude(client, model: str, article: Article) -> lis
                 "name": name,
                 "excerpt": (item.get("excerpt") or "").strip(),
                 "address": (item.get("address") or None),
+                "is_main_subject": bool(item.get("is_main_subject", True)),
             }
         )
     return cleaned
@@ -565,18 +572,23 @@ def get_sheets_service(client_secrets_path: Path, token_path: Path):
     creds = None
     if token_path.exists():
         creds = Credentials.from_authorized_user_file(str(token_path), GOOGLE_SCOPES)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+    needs_new_consent = not creds or not creds.valid
+    if creds and creds.expired and creds.refresh_token:
+        try:
             creds.refresh(Request())
-        else:
-            if not client_secrets_path.exists():
-                raise FileNotFoundError(
-                    f"Google OAuth client secret not found at {client_secrets_path}. "
-                    "Download one from Google Cloud Console (OAuth client type: Desktop app)."
-                )
-            flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets_path), GOOGLE_SCOPES)
-            creds = flow.run_local_server(port=0)
-        token_path.write_text(creds.to_json())
+            needs_new_consent = False
+        except Exception:
+            LOG.warning("Refresh token appears expired/revoked -- falling back to a fresh consent flow.")
+            needs_new_consent = True
+    if needs_new_consent:
+        if not client_secrets_path.exists():
+            raise FileNotFoundError(
+                f"Google OAuth client secret not found at {client_secrets_path}. "
+                "Download one from Google Cloud Console (OAuth client type: Desktop app)."
+            )
+        flow = InstalledAppFlow.from_client_secrets_file(str(client_secrets_path), GOOGLE_SCOPES)
+        creds = flow.run_local_server(port=0)
+    token_path.write_text(creds.to_json())
 
     return build("sheets", "v4", credentials=creds)
 
@@ -689,6 +701,8 @@ def _col_letter(n: int) -> str:
 LAT_HEADER = "Latitude"
 LON_HEADER = "Longitude"
 CUISINE_HEADER = "Cuisine"
+PRIMARY_SUBJECT_HEADER = "Primary Subject"
+STATUS_HEADER = "Status"
 
 
 def _ensure_columns(sheets_service, spreadsheet_id: str, headers: list[str]) -> list[int]:
@@ -891,6 +905,232 @@ def backfill_cuisines(
     return filled
 
 
+PRIMARY_SUBJECT_SYSTEM_PROMPT = """\
+You read local food-news articles from Cambridge Day (covering Cambridge/Somerville/\
+Boston, Massachusetts) and determine, for each restaurant already identified in the \
+article, whether it is the article's main subject. You respond with strict JSON only.\
+"""
+
+PRIMARY_SUBJECT_USER_TEMPLATE = """\
+Article text:
+\"\"\"
+{text}
+\"\"\"
+
+For each of these restaurant/food business names already identified in the article \
+above (exactly as given), determine whether it is a MAIN SUBJECT of the article -- \
+what the article is centrally about, reviewing or profiling -- as opposed to a \
+passing/incidental mention (a comparison, a former tenant of the same space, a \
+different location of the same chain mentioned briefly, an aside). An article can \
+legitimately have more than one main subject (e.g. a roundup covering several \
+places on purpose) -- don't force a single winner.
+
+Restaurant names:
+{names}
+
+Return ONLY a JSON object (no prose, no markdown code fences) mapping each name \
+exactly as given to true or false, e.g.:
+{{"Restaurant A": true, "Restaurant B": false}}
+"""
+
+
+def classify_primary_subject_with_claude(
+    client, model: str, article_text: str, names: list[str]
+) -> dict[str, bool]:
+    if not article_text or not names:
+        return {}
+
+    prompt = PRIMARY_SUBJECT_USER_TEMPLATE.format(
+        text=article_text, names="\n".join(f"- {n}" for n in names)
+    )
+    response = client.messages.create(
+        model=model,
+        max_tokens=1000,
+        system=PRIMARY_SUBJECT_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = "".join(block.text for block in response.content if getattr(block, "type", None) == "text").strip()
+    raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+    raw = re.sub(r"\n?```$", "", raw).strip()
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        LOG.warning("Could not parse primary-subject response; skipping. Raw: %.200s", raw)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    return {k: bool(v) for k, v in data.items() if isinstance(v, bool)}
+
+
+def backfill_primary_subject(
+    sheets_service,
+    claude,
+    model: str,
+    session: requests.Session,
+    spreadsheet_id: str,
+    sleep_s: float,
+    article_text_lookup: Optional[dict[str, str]] = None,
+) -> int:
+    """Classifies each row as a main subject of its article (Yes) or an incidental
+    mention (No) and fills in a Primary Subject column (added if missing). Rows from
+    the same article are grouped into a single Claude call. Doesn't touch rows that
+    already have a value, or rows with no article link.
+
+    `article_text_lookup` (url -> article text, e.g. built from a WXR export via
+    parse_wxr_file) avoids a live HTTP fetch for any article it covers."""
+    article_text_lookup = article_text_lookup or {}
+    (subject_col,) = _ensure_columns(sheets_service, spreadsheet_id, [PRIMARY_SUBJECT_HEADER])
+    last_col = _col_letter(max(subject_col, 4))  # need column D (Article) at least
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    by_article: dict[str, list[tuple[int, str]]] = {}
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        name = row[0] if len(row) > 0 else ""
+        article_url = row[3] if len(row) > 3 else ""
+        existing = row[subject_col - 1] if len(row) >= subject_col else ""
+        if name and article_url and not existing:
+            by_article.setdefault(article_url, []).append((i, name))
+
+    total_rows = sum(len(v) for v in by_article.values())
+    LOG.info("%d articles need primary-subject classification, covering %d rows.", len(by_article), total_rows)
+
+    filled = 0
+    pending_updates: list[dict] = []
+    for n, (article_url, items) in enumerate(by_article.items(), 1):
+        try:
+            text = article_text_lookup.get(article_url) or fetch_article_text(session, article_url)
+            classification = classify_primary_subject_with_claude(
+                claude, model, text, [name for _, name in items]
+            )
+        except Exception:
+            LOG.exception("Failed to classify %s -- skipping its rows.", article_url)
+            continue
+
+        for row_i, name in items:
+            is_main = classification.get(name)
+            if is_main is not None:
+                pending_updates.append(
+                    {
+                        "range": f"{SHEET_TAB_NAME}!{_col_letter(subject_col)}{row_i}",
+                        "values": [["Yes" if is_main else "No"]],
+                    }
+                )
+                filled += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Processed %d/%d articles, %d rows classified so far.", n, len(by_article), filled)
+
+        if article_url not in article_text_lookup:
+            time.sleep(sleep_s)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return filled
+
+
+# --------------------------------------------------------------------------- #
+# Business status (open/closed) via Google Places
+# --------------------------------------------------------------------------- #
+
+
+def lookup_business_status(
+    session: requests.Session, api_key: str, name: str, address: Optional[str]
+) -> Optional[str]:
+    """Returns Google Places' businessStatus for a restaurant ("OPERATIONAL",
+    "CLOSED_TEMPORARILY" or "CLOSED_PERMANENTLY"), or None if no match was found."""
+    query = f"{name}, {address}" if address else name
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": "places.businessStatus",
+    }
+    try:
+        resp = session.post(PLACES_SEARCH_TEXT_URL, json={"textQuery": query}, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        LOG.warning("Status lookup failed for %r: %s", name, exc)
+        return None
+
+    places = data.get("places") or []
+    if places:
+        return places[0].get("businessStatus")
+    return None
+
+
+class StatusResolver:
+    """Resolves (and caches, for this run only) a restaurant's business status via
+    Google Places. Unlike AddressResolver/CoordinateResolver, callers are expected to
+    re-check every row each run rather than skip ones that already have a value --
+    status changes over time, which is the whole point."""
+
+    def __init__(self, session: requests.Session, api_key: Optional[str], sleep_s: float):
+        self.session = session
+        self.api_key = api_key
+        self.sleep_s = sleep_s
+        self._cache: dict[tuple[str, str], Optional[str]] = {}
+
+    def resolve(self, name: str, address: Optional[str]) -> Optional[str]:
+        if not self.api_key:
+            return None
+        key = (name.strip().lower(), (address or "").strip().lower())
+        if key in self._cache:
+            return self._cache[key]
+        status = lookup_business_status(self.session, self.api_key, name, address)
+        self._cache[key] = status
+        time.sleep(self.sleep_s)
+        return status
+
+
+def backfill_business_status(sheets_service, spreadsheet_id: str, resolver: "StatusResolver") -> int:
+    """Looks up (via Places) and (re-)writes the Status column for every row that has
+    a name -- overwriting any existing value, since the point is catching restaurants
+    that have closed since the last run. Multiple rows for the same restaurant only
+    trigger one Places lookup (cached by name+address for this run)."""
+    (status_col,) = _ensure_columns(sheets_service, spreadsheet_id, [STATUS_HEADER])
+    last_col = _col_letter(max(status_col, 2))  # need column B (Address) at least
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    updated = 0
+    pending_updates: list[dict] = []
+    for n, (i, row) in enumerate(((i, row) for i, row in enumerate(rows, start=2)), 1):
+        name = row[0] if len(row) > 0 else ""
+        address = row[1] if len(row) > 1 else ""
+        if not name:
+            continue
+        status = resolver.resolve(name, address or None)
+        if status:
+            pending_updates.append(
+                {"range": f"{SHEET_TAB_NAME}!{_col_letter(status_col)}{i}", "values": [[status]]}
+            )
+            updated += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Checked %d/%d rows, %d statuses updated so far.", n, len(rows), updated)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return updated
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
@@ -963,6 +1203,27 @@ def parse_args(argv=None) -> argparse.Namespace:
             "if missing) for rows that don't have one yet."
         ),
     )
+    parser.add_argument(
+        "--filter-primary-subject",
+        action="store_true",
+        help=(
+            "Don't crawl again -- just classify each row as a main subject of its "
+            "article (Yes) or an incidental mention (No), via Claude, and fill in a "
+            "Primary Subject column (added if missing) for rows that don't have one "
+            "yet. If --xml-file is also given, article text is read from the export "
+            "instead of a live HTTP fetch wherever it covers that article."
+        ),
+    )
+    parser.add_argument(
+        "--check-status",
+        action="store_true",
+        help=(
+            "Don't crawl again -- just (re-)check every row's business status via "
+            "Google Places and write it to a Status column (added if missing), "
+            "overwriting any existing value since the point is catching restaurants "
+            "that have closed since the last run."
+        ),
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
@@ -981,7 +1242,13 @@ def main(argv=None) -> int:
     state = load_state(state_path)
     session = build_session()
 
-    if args.fill_missing_addresses or args.add_coordinates or args.add_cuisine:
+    if (
+        args.fill_missing_addresses
+        or args.add_coordinates
+        or args.add_cuisine
+        or args.filter_primary_subject
+        or args.check_status
+    ):
         if not state.get("spreadsheet_id"):
             LOG.error("No spreadsheet_id in %s -- run the script normally first to create a sheet.", state_path)
             return 1
@@ -1018,6 +1285,42 @@ def main(argv=None) -> int:
                 sheets_service, claude, args.anthropic_model, session, state["spreadsheet_id"], args.sleep
             )
             LOG.info("Filled in %d cuisines.", cuisines_filled)
+
+        if args.filter_primary_subject:
+            anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
+            if not anthropic_api_key:
+                LOG.error("ANTHROPIC_API_KEY is required for --filter-primary-subject.")
+                return 1
+            try:
+                from anthropic import Anthropic
+            except ImportError:
+                LOG.error("The 'anthropic' package is required: pip install anthropic")
+                return 1
+            claude = Anthropic(api_key=anthropic_api_key)
+            article_text_lookup: dict[str, str] = {}
+            if args.xml_file:
+                xml_articles = parse_wxr_file(Path(args.xml_file), args.category_nicename, None)
+                article_text_lookup = {a.url: a.text for a in xml_articles}
+                LOG.info("Loaded article text for %d articles from %s.", len(article_text_lookup), args.xml_file)
+            classified = backfill_primary_subject(
+                sheets_service,
+                claude,
+                args.anthropic_model,
+                session,
+                state["spreadsheet_id"],
+                args.sleep,
+                article_text_lookup,
+            )
+            LOG.info("Classified %d rows for primary subject.", classified)
+
+        if args.check_status:
+            places_api_key = os.environ.get("GOOGLE_MAPS_API_KEY")
+            if not places_api_key:
+                LOG.error("GOOGLE_MAPS_API_KEY is required for --check-status.")
+                return 1
+            status_resolver = StatusResolver(session, places_api_key, args.sleep)
+            updated = backfill_business_status(sheets_service, state["spreadsheet_id"], status_resolver)
+            LOG.info("Updated status for %d rows.", updated)
 
         return 0
 
@@ -1076,6 +1379,8 @@ def main(argv=None) -> int:
             continue
 
         for m in mentions:
+            if not m.get("is_main_subject", True):
+                continue
             address = resolver.resolve(m["name"], m["address"])
             new_rows.append(
                 RestaurantMention(
