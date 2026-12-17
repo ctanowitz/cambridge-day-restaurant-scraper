@@ -105,6 +105,7 @@ class Article:
     date: Optional[datetime]
     author: Optional[str]
     text: str = ""
+    image_url: str = ""
 
 
 @dataclass
@@ -248,6 +249,19 @@ def fetch_article_title(session: requests.Session, url: str) -> str:
     return TITLE_SUFFIX_RE.sub("", title_tag.get_text(strip=True)).strip()
 
 
+def fetch_article_image(session: requests.Session, url: str) -> str:
+    """Live-fetch fallback for an article's lead image, for URLs not covered by
+    a WXR export. Reads the page's og:image meta tag (set by the site's SEO
+    plugin to the post's featured image)."""
+    resp = session.get(url, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    meta_tag = soup.find("meta", property="og:image")
+    if meta_tag is None or not meta_tag.get("content"):
+        return ""
+    return meta_tag["content"].strip()
+
+
 # --------------------------------------------------------------------------- #
 # Parsing a local WordPress eXtended RSS (WXR) export
 # --------------------------------------------------------------------------- #
@@ -307,6 +321,17 @@ def parse_wxr_file(
     if channel is None:
         return []
 
+    # Build a map of attachment post ID -> file URL, so each post's featured
+    # image (referenced by ID via its "_thumbnail_id" postmeta) can be resolved.
+    attachment_urls: dict[str, str] = {}
+    for item in channel.findall("item"):
+        if item.findtext("wp:post_type", default="", namespaces=WXR_NAMESPACES) != "attachment":
+            continue
+        post_id = (item.findtext("wp:post_id", default="", namespaces=WXR_NAMESPACES) or "").strip()
+        url = (item.findtext("wp:attachment_url", default="", namespaces=WXR_NAMESPACES) or "").strip()
+        if post_id and url:
+            attachment_urls[post_id] = url
+
     articles: list[Article] = []
     for item in channel.findall("item"):
         post_type = item.findtext("wp:post_type", default="", namespaces=WXR_NAMESPACES)
@@ -344,6 +369,14 @@ def parse_wxr_file(
         author = item.findtext("dc:creator", default=None, namespaces=WXR_NAMESPACES)
         content = item.findtext("content:encoded", default="", namespaces=WXR_NAMESPACES) or ""
 
+        thumbnail_id = ""
+        for meta in item.findall("wp:postmeta", namespaces=WXR_NAMESPACES):
+            key = meta.findtext("wp:meta_key", default="", namespaces=WXR_NAMESPACES)
+            if key == "_thumbnail_id":
+                thumbnail_id = (meta.findtext("wp:meta_value", default="", namespaces=WXR_NAMESPACES) or "").strip()
+                break
+        image_url = attachment_urls.get(thumbnail_id, "")
+
         articles.append(
             Article(
                 url=link,
@@ -351,6 +384,7 @@ def parse_wxr_file(
                 date=date_dt,
                 author=author.strip() if author else None,
                 text=html_to_text(content),
+                image_url=image_url,
             )
         )
 
@@ -724,6 +758,7 @@ CUISINE_HEADER = "Cuisine"
 PRIMARY_SUBJECT_HEADER = "Primary Subject"
 STATUS_HEADER = "Status"
 HEADLINE_HEADER = "Headline"
+IMAGE_HEADER = "Image"
 
 
 def _ensure_columns(sheets_service, spreadsheet_id: str, headers: list[str]) -> list[int]:
@@ -906,6 +941,12 @@ def recheck_coordinates(
     )
     rows = result.get("values", [])
 
+    # Rows that *don't* need rechecking are themselves evidence: if another row
+    # for the exact same restaurant name already has a trustworthy address, reuse
+    # it directly instead of risking an ambiguous fresh Places lookup landing on
+    # a different (and wrong) same-area match -- a real failure mode seen in
+    # practice (e.g. a generic name search returning an unrelated nearby business).
+    known_good: dict[str, tuple[str, float, float]] = {}
     candidates = []
     for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
         name = row[0] if len(row) > 0 else ""
@@ -920,21 +961,27 @@ def recheck_coordinates(
             continue
         if _looks_unverified(address, lat, lon):
             candidates.append((i, name, address, lat, lon))
+        else:
+            known_good.setdefault(name.strip().lower(), (address, lat, lon))
 
     LOG.info("%d rows look unverified and will be re-geocoded.", len(candidates))
 
-    address_cache: dict[str, Optional[str]] = {}
     rechecked = 0
     changed = 0
     pending_updates: list[dict] = []
     for n, (i, name, old_address, old_lat, old_lon) in enumerate(candidates, 1):
         rechecked += 1
-        new_address, new_coords = lookup_place_with_location(session, api_key, name)
-        time.sleep(sleep_s)
-        if not new_coords or not _in_plausible_area(*new_coords):
-            new_coords = geocode_address(session, api_key, old_address)
-            new_address = None
+        reused = known_good.get(name.strip().lower())
+        if reused:
+            new_address, (new_lat, new_lon) = reused
+            new_coords = (new_lat, new_lon)
+        else:
+            new_address, new_coords = lookup_place_with_location(session, api_key, name)
             time.sleep(sleep_s)
+            if not new_coords or not _in_plausible_area(*new_coords):
+                new_coords = geocode_address(session, api_key, old_address)
+                new_address = None
+                time.sleep(sleep_s)
             if not new_coords or not _in_plausible_area(*new_coords):
                 LOG.warning(
                     "Row %d (%r, %r): could not verify a trustworthy location -- left unchanged.",
@@ -1372,6 +1419,74 @@ def backfill_headlines(
 
 
 # --------------------------------------------------------------------------- #
+# Article lead images
+# --------------------------------------------------------------------------- #
+
+
+def backfill_images(
+    sheets_service,
+    session: requests.Session,
+    spreadsheet_id: str,
+    sleep_s: float,
+    article_image_lookup: Optional[dict[str, str]] = None,
+) -> int:
+    """Fills in an Image column (added if missing) for rows that don't have one
+    yet, using the article's lead/featured photo. `article_image_lookup` (url ->
+    image URL, e.g. built from a WXR export) avoids a live HTTP fetch for any
+    article it covers; rows for articles outside it fall back to fetching the
+    page's og:image meta tag. Multiple rows for the same article only trigger
+    one lookup."""
+    article_image_lookup = article_image_lookup or {}
+    (image_col,) = _ensure_columns(sheets_service, spreadsheet_id, [IMAGE_HEADER])
+    last_col = _col_letter(max(image_col, 4))  # need column D (Article) at least
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    by_article: dict[str, list[int]] = {}
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        article_url = row[3] if len(row) > 3 else ""
+        existing = row[image_col - 1] if len(row) >= image_col else ""
+        if article_url and not existing:
+            by_article.setdefault(article_url, []).append(i)
+
+    LOG.info("%d articles need an image, covering %d rows.", len(by_article), sum(len(v) for v in by_article.values()))
+
+    filled = 0
+    pending_updates: list[dict] = []
+    for n, (article_url, row_indices) in enumerate(by_article.items(), 1):
+        image_url = article_image_lookup.get(article_url)
+        if not image_url:
+            try:
+                image_url = fetch_article_image(session, article_url)
+            except Exception:
+                LOG.exception("Failed to fetch image for %s -- skipping its rows.", article_url)
+                continue
+            time.sleep(sleep_s)
+        if not image_url:
+            continue
+
+        for row_i in row_indices:
+            pending_updates.append(
+                {"range": f"{SHEET_TAB_NAME}!{_col_letter(image_col)}{row_i}", "values": [[image_url]]}
+            )
+            filled += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Processed %d/%d articles, %d images filled so far.", n, len(by_article), filled)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return filled
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 
@@ -1485,6 +1600,17 @@ def parse_args(argv=None) -> argparse.Namespace:
             "live HTTP fetch wherever it covers that article."
         ),
     )
+    parser.add_argument(
+        "--add-image",
+        action="store_true",
+        help=(
+            "Don't crawl again -- just fill in an Image column (added if missing) "
+            "for rows that don't have one yet, using the article's lead/featured "
+            "photo. If --xml-file is also given, images are read from the export's "
+            "featured-image reference instead of a live HTTP fetch wherever it "
+            "covers that article."
+        ),
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
@@ -1511,6 +1637,7 @@ def main(argv=None) -> int:
         or args.filter_primary_subject
         or args.check_status
         or args.add_headline
+        or args.add_image
     ):
         if not state.get("spreadsheet_id"):
             LOG.error("No spreadsheet_id in %s -- run the script normally first to create a sheet.", state_path)
@@ -1604,6 +1731,17 @@ def main(argv=None) -> int:
                 sheets_service, session, state["spreadsheet_id"], args.sleep, article_title_lookup
             )
             LOG.info("Filled in %d headlines.", headlines_filled)
+
+        if args.add_image:
+            article_image_lookup: dict[str, str] = {}
+            if args.xml_file:
+                xml_articles = parse_wxr_file(Path(args.xml_file), args.category_nicename, None)
+                article_image_lookup = {a.url: a.image_url for a in xml_articles if a.image_url}
+                LOG.info("Loaded images for %d articles from %s.", len(article_image_lookup), args.xml_file)
+            images_filled = backfill_images(
+                sheets_service, session, state["spreadsheet_id"], args.sleep, article_image_lookup
+            )
+            LOG.info("Filled in %d images.", images_filled)
 
         return 0
 
