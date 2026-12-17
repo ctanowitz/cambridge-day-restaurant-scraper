@@ -233,6 +233,21 @@ def fetch_article_text(session: requests.Session, url: str) -> str:
     return text
 
 
+TITLE_SUFFIX_RE = re.compile(r"\s*-\s*Cambridge Day\s*$")
+
+
+def fetch_article_title(session: requests.Session, url: str) -> str:
+    """Live-fetch fallback for an article's headline, for URLs not covered by a
+    WXR export. Reads the page's <title> tag and strips the site's own suffix."""
+    resp = session.get(url, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    title_tag = soup.find("title")
+    if title_tag is None:
+        return ""
+    return TITLE_SUFFIX_RE.sub("", title_tag.get_text(strip=True)).strip()
+
+
 # --------------------------------------------------------------------------- #
 # Parsing a local WordPress eXtended RSS (WXR) export
 # --------------------------------------------------------------------------- #
@@ -703,6 +718,7 @@ LON_HEADER = "Longitude"
 CUISINE_HEADER = "Cuisine"
 PRIMARY_SUBJECT_HEADER = "Primary Subject"
 STATUS_HEADER = "Status"
+HEADLINE_HEADER = "Headline"
 
 
 def _ensure_columns(sheets_service, spreadsheet_id: str, headers: list[str]) -> list[int]:
@@ -1132,6 +1148,73 @@ def backfill_business_status(sheets_service, spreadsheet_id: str, resolver: "Sta
 
 
 # --------------------------------------------------------------------------- #
+# Article headlines
+# --------------------------------------------------------------------------- #
+
+
+def backfill_headlines(
+    sheets_service,
+    session: requests.Session,
+    spreadsheet_id: str,
+    sleep_s: float,
+    article_title_lookup: Optional[dict[str, str]] = None,
+) -> int:
+    """Fills in a Headline column (added if missing) for rows that don't have one
+    yet, using the article's real title. `article_title_lookup` (url -> title, e.g.
+    built from a WXR export) avoids a live HTTP fetch for any article it covers;
+    rows for articles outside it fall back to fetching the page's <title> tag.
+    Multiple rows for the same article only trigger one lookup."""
+    article_title_lookup = article_title_lookup or {}
+    (headline_col,) = _ensure_columns(sheets_service, spreadsheet_id, [HEADLINE_HEADER])
+    last_col = _col_letter(max(headline_col, 4))  # need column D (Article) at least
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    by_article: dict[str, list[int]] = {}
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        article_url = row[3] if len(row) > 3 else ""
+        existing = row[headline_col - 1] if len(row) >= headline_col else ""
+        if article_url and not existing:
+            by_article.setdefault(article_url, []).append(i)
+
+    LOG.info("%d articles need a headline, covering %d rows.", len(by_article), sum(len(v) for v in by_article.values()))
+
+    filled = 0
+    pending_updates: list[dict] = []
+    for n, (article_url, row_indices) in enumerate(by_article.items(), 1):
+        title = article_title_lookup.get(article_url)
+        if not title:
+            try:
+                title = fetch_article_title(session, article_url)
+            except Exception:
+                LOG.exception("Failed to fetch title for %s -- skipping its rows.", article_url)
+                continue
+            time.sleep(sleep_s)
+        if not title:
+            continue
+
+        for row_i in row_indices:
+            pending_updates.append(
+                {"range": f"{SHEET_TAB_NAME}!{_col_letter(headline_col)}{row_i}", "values": [[title]]}
+            )
+            filled += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Processed %d/%d articles, %d headlines filled so far.", n, len(by_article), filled)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return filled
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 
@@ -1224,6 +1307,16 @@ def parse_args(argv=None) -> argparse.Namespace:
             "that have closed since the last run."
         ),
     )
+    parser.add_argument(
+        "--add-headline",
+        action="store_true",
+        help=(
+            "Don't crawl again -- just fill in a Headline column (added if missing) "
+            "for rows that don't have one yet, using the article's real title. If "
+            "--xml-file is also given, titles are read from the export instead of a "
+            "live HTTP fetch wherever it covers that article."
+        ),
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
@@ -1248,6 +1341,7 @@ def main(argv=None) -> int:
         or args.add_cuisine
         or args.filter_primary_subject
         or args.check_status
+        or args.add_headline
     ):
         if not state.get("spreadsheet_id"):
             LOG.error("No spreadsheet_id in %s -- run the script normally first to create a sheet.", state_path)
@@ -1321,6 +1415,17 @@ def main(argv=None) -> int:
             status_resolver = StatusResolver(session, places_api_key, args.sleep)
             updated = backfill_business_status(sheets_service, state["spreadsheet_id"], status_resolver)
             LOG.info("Updated status for %d rows.", updated)
+
+        if args.add_headline:
+            article_title_lookup: dict[str, str] = {}
+            if args.xml_file:
+                xml_articles = parse_wxr_file(Path(args.xml_file), args.category_nicename, None)
+                article_title_lookup = {a.url: a.title for a in xml_articles}
+                LOG.info("Loaded titles for %d articles from %s.", len(article_title_lookup), args.xml_file)
+            headlines_filled = backfill_headlines(
+                sheets_service, session, state["spreadsheet_id"], args.sleep, article_title_lookup
+            )
+            LOG.info("Filled in %d headlines.", headlines_filled)
 
         return 0
 
