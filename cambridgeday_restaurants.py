@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 """
-Crawl the Food + Drink category of cambridgeday.com, use Claude to identify every
-restaurant/cafe/bar named in each article, look up addresses via Google Places,
-and write everything into a Google Sheet.
+Identify every restaurant/cafe/bar named in Cambridge Day's Food + Drink articles,
+use Claude to extract them, look up addresses via Google Places, and write
+everything into a Google Sheet.
+
+Articles can come from either of two sources:
+  1. A local WordPress eXtended RSS (WXR) export -- pass --xml-file /path/to/export.xml
+     (e.g. a file downloaded from the site's Tools > Export admin page). This reads
+     each post's full content directly out of the export, so no network access is
+     needed to gather article text, and it's robust to the live site's HTML changing.
+  2. Live-crawling the category archive (the original/default behavior) at
+     --category-url, fetching each article's HTML over HTTP.
+
+Either way, the downstream pipeline is identical: Claude extraction, Places
+address/coordinate lookup, and Google Sheets writing.
 
 Setup:
     pip install -r requirements.txt
@@ -13,28 +24,34 @@ Setup:
     script (or pass --client-secrets /path/to/file.json).
 
 Run:
-    python3 cambridgeday_restaurants.py
+    python3 cambridgeday_restaurants.py --xml-file /path/to/export.xml
+    python3 cambridgeday_restaurants.py   # live-crawl mode (original behavior)
 
 The first run opens a browser for a one-time Google sign-in/consent, then caches
 a token.json next to this script. Re-running the script only processes articles
 it hasn't seen before (tracked in cambridgeday_state.json) and appends new rows
-to the same Google Sheet.
+to the same Google Sheet -- state is shared across both source modes, keyed by
+article URL, so switching modes (or using both over time) won't re-process the
+same article twice.
 
-Use --dry-run to crawl + extract + resolve addresses without touching Google Sheets
-(writes the results to a local JSON file instead) -- handy for checking quality
-before spending a real Sheets write.
+Use --dry-run to gather + extract + resolve addresses without touching Google
+Sheets (writes the results to a local JSON file instead) -- handy for checking
+quality before spending a real Sheets write.
 """
 
 from __future__ import annotations
 
 import argparse
+import html as html_module
 import json
 import logging
 import re
 import sys
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin
@@ -59,6 +76,16 @@ TRAILING_BOILERPLATE_MARKERS = (
 # Cambridge, MA city center -- used to bias Places API results toward the area
 # Cambridge Day actually covers (Cambridge/Somerville/Boston metro).
 CAMBRIDGE_MA_LATLNG = (42.3736, -71.1097)
+
+# WordPress eXtended RSS (WXR) export namespaces, per the wxr_version="1.2" schema.
+WXR_NAMESPACES = {
+    "wp": "http://wordpress.org/export/1.2/",
+    "content": "http://purl.org/rss/1.0/modules/content/",
+    "excerpt": "http://wordpress.org/export/1.2/excerpt/",
+    "dc": "http://purl.org/dc/elements/1.1/",
+}
+# The <category domain="category" nicename="..."> value for Food + Drink posts.
+DEFAULT_CATEGORY_NICENAME = "food"
 
 DEFAULT_STATE_FILE = "cambridgeday_state.json"
 DEFAULT_CLIENT_SECRETS = "client_secret.json"
@@ -204,6 +231,116 @@ def fetch_article_text(session: requests.Session, url: str) -> str:
             break
 
     return text
+
+
+# --------------------------------------------------------------------------- #
+# Parsing a local WordPress eXtended RSS (WXR) export
+# --------------------------------------------------------------------------- #
+
+
+def html_to_text(raw_html: str) -> str:
+    """Converts a WXR <content:encoded> blob -- which may mix Gutenberg block
+    comments, classic-editor shortcodes (e.g. [caption]...[/caption]) and raw
+    HTML, depending on how old the post is -- into plain text."""
+    text = raw_html
+    # Strip Gutenberg block editor comments, e.g. <!-- wp:paragraph --> / <!-- /wp:paragraph -->
+    text = re.sub(r"<!--\s*/?wp:.*?-->", " ", text, flags=re.DOTALL)
+    # Strip classic-editor [caption ...] / [/caption] shortcode markers, keeping the
+    # caption text itself (often has useful info, e.g. a restaurant name/address).
+    text = re.sub(r"\[caption[^\]]*\]", " ", text)
+    text = re.sub(r"\[/caption\]", " ", text)
+    # Defensively strip any other bracket shortcodes, e.g. [gallery], [embed].
+    text = re.sub(r"\[/?[a-zA-Z][a-zA-Z0-9_-]*(?:\s[^\]]*)?\]", " ", text)
+    # Drop script/style blocks entirely.
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    # Strip remaining HTML tags.
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_module.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    for marker in TRAILING_BOILERPLATE_MARKERS:
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].strip()
+            break
+
+    return text
+
+
+# Control characters that are illegal in XML 1.0 (expat will refuse to parse a file
+# containing one) but occasionally slip into a WordPress export via a bad copy/paste.
+_XML_ILLEGAL_CHARS_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def parse_wxr_file(
+    xml_path: Path,
+    category_nicename: str,
+    cutoff_dt: Optional[datetime],
+) -> list[Article]:
+    """Parses a local WordPress eXtended RSS (WXR) export and returns every
+    published post tagged with the given category (matched against a
+    <category domain="category" nicename="..."> element), newest first.
+
+    Unlike the live-crawl path, article text comes straight from the export's
+    <content:encoded> field -- no HTTP requests needed."""
+    raw = xml_path.read_text(encoding="utf-8")
+    cleaned, n_stripped = _XML_ILLEGAL_CHARS_RE.subn(" ", raw)
+    if n_stripped:
+        LOG.warning("Stripped %d XML-illegal control character(s) from %s.", n_stripped, xml_path)
+    root = ET.fromstring(cleaned)
+    channel = root.find("channel")
+    if channel is None:
+        return []
+
+    articles: list[Article] = []
+    for item in channel.findall("item"):
+        post_type = item.findtext("wp:post_type", default="", namespaces=WXR_NAMESPACES)
+        if post_type != "post":
+            continue
+        status = item.findtext("wp:status", default="", namespaces=WXR_NAMESPACES)
+        if status != "publish":
+            continue
+
+        in_category = any(
+            cat.get("domain") == "category" and cat.get("nicename") == category_nicename
+            for cat in item.findall("category")
+        )
+        if not in_category:
+            continue
+
+        pub_date_text = (item.findtext("pubDate", default="") or "").strip()
+        date_dt = None
+        if pub_date_text:
+            try:
+                date_dt = parsedate_to_datetime(pub_date_text)
+            except (TypeError, ValueError):
+                date_dt = None
+        if date_dt is not None and date_dt.tzinfo is None:
+            date_dt = date_dt.replace(tzinfo=timezone.utc)
+
+        if cutoff_dt is not None and date_dt is not None and date_dt < cutoff_dt:
+            continue
+
+        # Titles are stored with literal HTML entities inside the CDATA (e.g. "&amp;"
+        # that should render as "&") -- unescape them, unlike content (already handled
+        # by html_to_text) which also needs full tag/shortcode stripping.
+        title = html_module.unescape((item.findtext("title", default="") or "").strip())
+        link = (item.findtext("link", default="") or "").strip()
+        author = item.findtext("dc:creator", default=None, namespaces=WXR_NAMESPACES)
+        content = item.findtext("content:encoded", default="", namespaces=WXR_NAMESPACES) or ""
+
+        articles.append(
+            Article(
+                url=link,
+                title=title,
+                date=date_dt,
+                author=author.strip() if author else None,
+                text=html_to_text(content),
+            )
+        )
+
+    articles.sort(key=lambda a: a.date or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    return articles
 
 
 # --------------------------------------------------------------------------- #
@@ -762,7 +899,30 @@ def backfill_cuisines(
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--category-url", default=DEFAULT_CATEGORY_URL)
-    parser.add_argument("--years-back", type=float, default=3.0)
+    parser.add_argument(
+        "--xml-file",
+        default=None,
+        help=(
+            "Parse Food + Drink articles from a local WordPress eXtended RSS (WXR) "
+            "export instead of live-crawling the site. Article text comes straight "
+            "from the export (no HTTP requests needed to gather it)."
+        ),
+    )
+    parser.add_argument(
+        "--category-nicename",
+        default=DEFAULT_CATEGORY_NICENAME,
+        help="WXR <category domain=\"category\" nicename=\"...\"> slug to filter to when using --xml-file.",
+    )
+    parser.add_argument(
+        "--years-back",
+        type=float,
+        default=None,
+        help=(
+            "Only process articles from the last N years. Defaults to 3.0 when "
+            "live-crawling; with --xml-file, defaults to no cutoff (every matching "
+            "post in the export is processed)."
+        ),
+    )
     parser.add_argument("--max-pages", type=int, default=300, help="Safety cap on listing pages to crawl.")
     parser.add_argument("--limit", type=int, default=None, help="Only process the first N new articles (testing).")
     parser.add_argument("--sleep", type=float, default=0.5, help="Seconds to sleep between HTTP requests.")
@@ -877,11 +1037,25 @@ def main(argv=None) -> int:
         LOG.warning("GOOGLE_MAPS_API_KEY is not set -- addresses will only come from article text.")
 
     processed_urls = set(state["processed_urls"])
-    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=int(args.years_back * 365.25))
 
-    LOG.info("Crawling %s back to %s ...", args.category_url, cutoff_dt.date())
-    all_articles = crawl_article_list(session, args.category_url, cutoff_dt, args.max_pages, args.sleep)
-    LOG.info("Found %d articles within the window.", len(all_articles))
+    if args.xml_file:
+        cutoff_dt = None
+        if args.years_back is not None:
+            cutoff_dt = datetime.now(timezone.utc) - timedelta(days=int(args.years_back * 365.25))
+            LOG.info(
+                "Parsing %s (category=%r) back to %s ...",
+                args.xml_file, args.category_nicename, cutoff_dt.date(),
+            )
+        else:
+            LOG.info("Parsing %s (category=%r), no date cutoff ...", args.xml_file, args.category_nicename)
+        all_articles = parse_wxr_file(Path(args.xml_file), args.category_nicename, cutoff_dt)
+        LOG.info("Found %d articles in the export matching the category.", len(all_articles))
+    else:
+        years_back = args.years_back if args.years_back is not None else 3.0
+        cutoff_dt = datetime.now(timezone.utc) - timedelta(days=int(years_back * 365.25))
+        LOG.info("Crawling %s back to %s ...", args.category_url, cutoff_dt.date())
+        all_articles = crawl_article_list(session, args.category_url, cutoff_dt, args.max_pages, args.sleep)
+        LOG.info("Found %d articles within the window.", len(all_articles))
 
     new_articles = [a for a in all_articles if a.url not in processed_urls]
     if args.limit is not None:
@@ -894,7 +1068,8 @@ def main(argv=None) -> int:
     for i, article in enumerate(new_articles, 1):
         LOG.info("[%d/%d] %s", i, len(new_articles), article.title)
         try:
-            article.text = fetch_article_text(session, article.url)
+            if not article.text:
+                article.text = fetch_article_text(session, article.url)
             mentions = extract_restaurants_with_claude(claude, args.anthropic_model, article)
         except Exception:
             LOG.exception("Failed to process %s -- skipping.", article.url)
