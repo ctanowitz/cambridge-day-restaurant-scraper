@@ -514,15 +514,20 @@ class AddressResolver:
 
 
 def geocode_address(session: requests.Session, api_key: str, address: str) -> Optional[tuple[float, float]]:
+    lat, lng = CAMBRIDGE_MA_LATLNG
+    body = {
+        "textQuery": address,
+        "locationBias": {
+            "circle": {"center": {"latitude": lat, "longitude": lng}, "radius": 20000.0}
+        },
+    }
     headers = {
         "Content-Type": "application/json",
         "X-Goog-Api-Key": api_key,
         "X-Goog-FieldMask": "places.location",
     }
     try:
-        resp = session.post(
-            PLACES_SEARCH_TEXT_URL, json={"textQuery": address}, headers=headers, timeout=15
-        )
+        resp = session.post(PLACES_SEARCH_TEXT_URL, json=body, headers=headers, timeout=15)
         resp.raise_for_status()
         data = resp.json()
     except requests.RequestException as exc:
@@ -808,6 +813,158 @@ def backfill_missing_coordinates(sheets_service, spreadsheet_id: str, resolver: 
 
     _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
     return filled
+
+
+# A generous box around Cambridge's actual coverage area (Cambridge, Somerville,
+# inner Arlington, Allston/Boston border). A result outside this is implausible
+# for a Cambridge Day restaurant mention and should not be trusted, even if it's
+# technically still in Massachusetts (e.g. Lexington or Dover matching a
+# same-named street/business elsewhere).
+PLAUSIBLE_AREA_BBOX = (42.30, 42.43, -71.20, -71.00)  # (min_lat, max_lat, min_lng, max_lng)
+
+
+def _in_plausible_area(lat: float, lon: float) -> bool:
+    min_lat, max_lat, min_lng, max_lng = PLAUSIBLE_AREA_BBOX
+    return min_lat <= lat <= max_lat and min_lng <= lon <= max_lng
+
+
+def _looks_unverified(address: str, lat: Optional[float], lon: Optional[float]) -> bool:
+    """True if an address/coordinate pair looks like it could be a bad geocode.
+
+    An address with no comma is raw article text that never went through Places
+    (so it has no city/state to disambiguate a common street name from a
+    same-named one elsewhere) -- that's exactly the shape that has previously
+    produced wildly wrong matches, even when the resulting coordinate happens
+    to fall inside Massachusetts.
+    """
+    if "," not in address:
+        return True
+    if lat is None or lon is None:
+        return False
+    return not _in_plausible_area(lat, lon)
+
+
+def lookup_place_with_location(
+    session: requests.Session, api_key: str, name: str
+) -> tuple[Optional[str], Optional[tuple[float, float]]]:
+    """Like `lookup_address`, but also returns the place's location."""
+    lat, lng = CAMBRIDGE_MA_LATLNG
+    body = {
+        "textQuery": f"{name} restaurant Cambridge Massachusetts",
+        "locationBias": {
+            "circle": {"center": {"latitude": lat, "longitude": lng}, "radius": 20000.0}
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": api_key,
+        "X-Goog-FieldMask": "places.formattedAddress,places.location",
+    }
+    try:
+        resp = session.post(PLACES_SEARCH_TEXT_URL, json=body, headers=headers, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except requests.RequestException as exc:
+        LOG.warning("Name-based lookup failed for %r: %s", name, exc)
+        return None, None
+
+    places = data.get("places") or []
+    if not places:
+        return None, None
+    place = places[0]
+    location = place.get("location")
+    coords = (location["latitude"], location["longitude"]) if location else None
+    return place.get("formattedAddress"), coords
+
+
+def recheck_coordinates(
+    sheets_service, spreadsheet_id: str, session: requests.Session, api_key: str, sleep_s: float
+) -> tuple[int, int]:
+    """Re-geocodes rows whose existing Latitude/Longitude look untrustworthy
+    (see `_looks_unverified`), overwriting them if a trustworthy re-geocode
+    disagrees.
+
+    Tries a name-based Places lookup first (more reliable -- it matches the
+    actual business rather than hoping a bare street address disambiguates
+    correctly) and falls back to geocoding the stored Address text. A result is
+    only trusted if it falls within `PLAUSIBLE_AREA_BBOX`; if neither signal
+    produces a trustworthy result, the row is left untouched and logged for
+    manual review rather than overwritten with an equally unreliable guess.
+
+    Unlike `backfill_missing_coordinates`, this can overwrite already-filled
+    cells -- it's meant to be run after fixing a geocoding bug, to repair rows
+    that were resolved incorrectly before the fix.
+    """
+    lat_col, lon_col = _ensure_columns(sheets_service, spreadsheet_id, [LAT_HEADER, LON_HEADER])
+    last_col = _col_letter(max(2, lat_col, lon_col))
+
+    result = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A2:{last_col}")
+        .execute(num_retries=5)
+    )
+    rows = result.get("values", [])
+
+    candidates = []
+    for i, row in enumerate(rows, start=2):  # sheet rows are 1-indexed; row 1 is the header
+        name = row[0] if len(row) > 0 else ""
+        address = row[1] if len(row) > 1 else ""
+        lat_raw = row[lat_col - 1] if len(row) >= lat_col else ""
+        lon_raw = row[lon_col - 1] if len(row) >= lon_col else ""
+        if not name or not address or not lat_raw or not lon_raw:
+            continue
+        try:
+            lat, lon = float(lat_raw), float(lon_raw)
+        except ValueError:
+            continue
+        if _looks_unverified(address, lat, lon):
+            candidates.append((i, name, address, lat, lon))
+
+    LOG.info("%d rows look unverified and will be re-geocoded.", len(candidates))
+
+    address_cache: dict[str, Optional[str]] = {}
+    rechecked = 0
+    changed = 0
+    pending_updates: list[dict] = []
+    for n, (i, name, old_address, old_lat, old_lon) in enumerate(candidates, 1):
+        rechecked += 1
+        new_address, new_coords = lookup_place_with_location(session, api_key, name)
+        time.sleep(sleep_s)
+        if not new_coords or not _in_plausible_area(*new_coords):
+            new_coords = geocode_address(session, api_key, old_address)
+            new_address = None
+            time.sleep(sleep_s)
+            if not new_coords or not _in_plausible_area(*new_coords):
+                LOG.warning(
+                    "Row %d (%r, %r): could not verify a trustworthy location -- left unchanged.",
+                    i, name, old_address,
+                )
+                continue
+
+        new_lat, new_lon = new_coords
+        if abs(new_lat - old_lat) > 0.002 or abs(new_lon - old_lon) > 0.002:
+            LOG.info(
+                "Row %d (%r): (%s, %s) -> (%s, %s)",
+                i, name, old_lat, old_lon, new_lat, new_lon,
+            )
+            pending_updates.append(
+                {"range": f"{SHEET_TAB_NAME}!{_col_letter(lat_col)}{i}", "values": [[new_lat]]}
+            )
+            pending_updates.append(
+                {"range": f"{SHEET_TAB_NAME}!{_col_letter(lon_col)}{i}", "values": [[new_lon]]}
+            )
+            if new_address and new_address != old_address:
+                pending_updates.append({"range": f"{SHEET_TAB_NAME}!B{i}", "values": [[new_address]]})
+            changed += 1
+
+        if len(pending_updates) >= CELL_WRITE_CHUNK_SIZE * 2:
+            _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+            pending_updates = []
+            LOG.info("Rechecked %d/%d, %d changed so far.", n, len(candidates), changed)
+
+    _flush_cell_updates(sheets_service, spreadsheet_id, pending_updates)
+    return rechecked, changed
 
 
 CUISINE_SYSTEM_PROMPT = """\
@@ -1278,6 +1435,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--recheck-coordinates",
+        action="store_true",
+        help=(
+            "Don't crawl or call Claude -- re-geocode rows whose existing "
+            "Latitude/Longitude look untrustworthy (address has no city/state, or "
+            "the coordinate falls outside Massachusetts/nearby), overwriting them "
+            "if the re-geocode disagrees. Fixes rows resolved before the Places "
+            "location-bias fix to geocode_address()."
+        ),
+    )
+    parser.add_argument(
         "--add-cuisine",
         action="store_true",
         help=(
@@ -1338,6 +1506,7 @@ def main(argv=None) -> int:
     if (
         args.fill_missing_addresses
         or args.add_coordinates
+        or args.recheck_coordinates
         or args.add_cuisine
         or args.filter_primary_subject
         or args.check_status
@@ -1348,10 +1517,13 @@ def main(argv=None) -> int:
             return 1
         sheets_service = get_sheets_service(Path(args.client_secrets), Path(args.token_file))
 
-        if args.fill_missing_addresses or args.add_coordinates:
+        if args.fill_missing_addresses or args.add_coordinates or args.recheck_coordinates:
             places_api_key = os.environ.get("GOOGLE_MAPS_API_KEY")
             if not places_api_key:
-                LOG.error("GOOGLE_MAPS_API_KEY is required for --fill-missing-addresses/--add-coordinates.")
+                LOG.error(
+                    "GOOGLE_MAPS_API_KEY is required for --fill-missing-addresses/"
+                    "--add-coordinates/--recheck-coordinates."
+                )
                 return 1
 
             if args.fill_missing_addresses:
@@ -1363,6 +1535,12 @@ def main(argv=None) -> int:
                 coord_resolver = CoordinateResolver(session, places_api_key, args.sleep)
                 geocoded = backfill_missing_coordinates(sheets_service, state["spreadsheet_id"], coord_resolver)
                 LOG.info("Filled in %d sets of coordinates.", geocoded)
+
+            if args.recheck_coordinates:
+                rechecked, changed = recheck_coordinates(
+                    sheets_service, state["spreadsheet_id"], session, places_api_key, args.sleep
+                )
+                LOG.info("Rechecked %d rows, changed %d.", rechecked, changed)
 
         if args.add_cuisine:
             anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
